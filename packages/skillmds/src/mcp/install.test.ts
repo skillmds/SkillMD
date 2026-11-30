@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installFromRegistry } from "./install.js";
 import type { ToolContext } from "./tools.js";
-import { IntegrityError } from "../api.js";
+import { IntegrityError, RegistryError } from "../api.js";
 import { readLock } from "../lock.js";
 import { installSkill } from "../installer.js";
 
@@ -119,31 +119,76 @@ describe("installFromRegistry", () => {
     const home = tmp();
     const r = await installFromRegistry({ slug: "o/demo", scope: "global" }, packCtx(home, tmp()), {
       fetchBundle: async () => null,
-      resolvePackFiles: async () => ({ raw: BAD_RAW, files: [{ path: "SKILL.md", contents: BAD_RAW }], pinMiss: true }),
+      resolvePackFiles: async () => ({ raw: BAD_RAW, files: [{ path: "SKILL.md", contents: BAD_RAW }], }),
     });
     expect(r.isError).toBe(true);
     expect(r.content[0]!.text).toMatch(/failed validation/);
     expect(existsSync(join(home, ".agents"))).toBe(false);
   });
 
-  it("notes an unpinned pack fallback in the install summary", async () => {
+  it("refuses a pinned pack whose pinned source is gone, and writes nothing", async () => {
     const home = tmp();
     mkdirSync(join(home, ".claude"));
     const r = await installFromRegistry({ slug: "o/demo", scope: "global" }, packCtx(home, tmp()), {
       fetchBundle: async () => null,
-      resolvePackFiles: async () => ({
-        raw: RAW,
-        files: [
-          { path: "SKILL.md", contents: RAW },
-          { path: "reference.md", contents: "extra" },
-        ],
-        pinMiss: true,
-      }),
+      resolvePackFiles: async () => null,
+    });
+    expect(r.isError).toBe(true);
+    expect(r.content[0]!.text).toMatch(/pinned source is no longer available/);
+    expect(existsSync(join(home, ".agents"))).toBe(false);
+  });
+
+  it("installs a pack from its pinned source", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".claude"));
+    const r = await installFromRegistry({ slug: "o/demo", scope: "global" }, packCtx(home, tmp()), {
+      fetchBundle: async () => null,
+      resolvePackFiles: async () => ({ raw: RAW, files: [{ path: "SKILL.md", contents: RAW }, { path: "reference.md", contents: "extra" }] }),
     });
     expect(r.isError).toBeFalsy();
-    expect((r.structuredContent as { note?: string }).note).toMatch(/pinned commit/);
     expect((r.structuredContent as { files_written: number }).files_written).toBe(2);
     expect(existsSync(join(home, ".agents", "skills", "demo", "reference.md"))).toBe(true);
+  });
+
+  it("returns the threat warnings in the tool result and writes no program file", async () => {
+    const home = tmp();
+    mkdirSync(join(home, ".claude"));
+    const pe = Buffer.alloc(0x100); pe.write("MZ"); pe.writeUInt32LE(0x80, 0x3c); pe.write("PE\0\0", 0x80, "latin1");
+    const labelled = { ...skill, type: "pack", threat_labels: ["ships_binaries", "install_hook"] };
+    const c = ctxWith(home, tmp(), { api: (async (path: string) => (path === "/api/skills/o/demo" ? labelled : {})) as ToolContext["api"] });
+    const r = await installFromRegistry({ slug: "o/demo", scope: "global" }, c, {
+      fetchBundle: async () => [{ path: "SKILL.md", contents: Buffer.from(RAW) }, { path: "tool.txt", contents: pe }, { path: "x.dll", contents: Buffer.from("x") }],
+    });
+    expect(r.isError).toBeFalsy();
+    const sc = r.structuredContent as { warnings: string[]; files_skipped: string[]; files_written: number };
+    expect(sc.warnings).toEqual(["This skill includes a program file. It is not installed.", "This skill runs code when installed. Review it before using it."]);
+    expect(sc.files_skipped).toEqual(["tool.txt", "x.dll"]);
+    expect(sc.files_written).toBe(1);
+    expect(r.content[0]!.text).toContain("WARNING: This skill runs code when installed. Review it before using it.");
+    expect(existsSync(join(home, ".agents", "skills", "demo", "tool.txt"))).toBe(false);
+    expect(existsSync(join(home, ".agents", "skills", "demo", "x.dll"))).toBe(false);
+  });
+
+  it("denies a skill by threat label", async () => {
+    const home = tmp();
+    const labelled = { ...skill, threat_labels: ["install_hook"] };
+    const c = ctxWith(home, tmp(), { api: (async () => labelled) as ToolContext["api"] });
+    const r = await installFromRegistry({ slug: "o/demo", scope: "global", deny: ["install_hook"] }, c);
+    expect(r.isError).toBe(true);
+    expect(r.content[0]!.text).toMatch(/denied security flags: install_hook/);
+    expect(existsSync(join(home, ".agents"))).toBe(false);
+  });
+
+  it("says a held skill is not available (detail or bundle 404) and writes nothing", async () => {
+    const home = tmp();
+    const gone = () => new RegistryError("SkillMD API 404", 404);
+    const a = await installFromRegistry({ slug: "o/demo", scope: "global" }, ctxWith(home, tmp(), { api: (async () => { throw gone(); }) as ToolContext["api"] }));
+    expect(a.isError).toBe(true);
+    expect(a.content[0]!.text).toContain("This skill is not available on SkillMD.");
+    const b = await installFromRegistry({ slug: "o/demo", scope: "global" }, ctx(home, tmp()), { fetchBundle: async () => { throw new RegistryError("This skill is not available on SkillMD.", 404); } });
+    expect(b.isError).toBe(true);
+    expect(b.content[0]!.text).toContain("This skill is not available on SkillMD.");
+    expect(existsSync(join(home, ".agents"))).toBe(false);
   });
 
   it("refuses a pack that fails integrity verification without writing", async () => {

@@ -13,6 +13,13 @@ export class IntegrityError extends Error {
   }
 }
 
+/** What a person is told when the registry has no skill to give: it was never
+ *  there, was removed, or is held back. One wording for all three. */
+export const NOT_AVAILABLE = "This skill is not available on SkillMD.";
+
+/** Why a pinned skill cannot be installed once its pinned source is gone. */
+export const PIN_GONE = "its pinned source is no longer available upstream, so it was not installed";
+
 /** Thrown when a registry request fails. `status` is set for HTTP error
  *  responses and absent for network-level failures (DNS, connection refused,
  *  proxy CONNECT denial). Callers use it to tell "the skill isn't in the

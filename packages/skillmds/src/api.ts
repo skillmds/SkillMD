@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isAllowedSourceUrl } from "@skillmds/core";
 import { FETCH_TIMEOUT_MS, MAX_PACK_BYTES, MAX_PACK_FILES } from "./limits.js";
 import { resolveApi, resolveToken, realSources, hostOf, DEFAULT_API } from "./config.js";
-import { IntegrityError, RegistryError } from "./errors.js";
+import { IntegrityError, NOT_AVAILABLE, RegistryError } from "./errors.js";
 import { describeFailure, retryingFetch } from "./retry.js";
 import type { RetryOptions } from "./retry.js";
 import type { GlobalFlags, ResolveSources } from "./config.js";
@@ -12,7 +12,7 @@ import type { GlobalFlags, ResolveSources } from "./config.js";
 // SKILL.md materialization + the companion-file SSRF guard live in
 // @skillmds/core so the CLI and the MCP server share one implementation.
 export { isAllowedSourceUrl, reconstructSkillMd, skillMdFor } from "@skillmds/core";
-export { IntegrityError, RegistryError };
+export { IntegrityError, NOT_AVAILABLE, RegistryError };
 
 export interface ClientOptions {
   fetch?: typeof fetch;
@@ -141,6 +141,9 @@ export async function fetchBundle(base: string, slug: string, token?: string, op
     if (strict) throw asRegistryError(e, base, timeoutMs);
     res = null;
   }
+  // A skill the registry holds back (or no longer has) answers 404 here. That is
+  // an answer, not a reason to look for the files somewhere else.
+  if (res && res.status === 404) throw new RegistryError(NOT_AVAILABLE, 404);
   if (!res || !res.ok) {
     if (strict) throw new RegistryError(`SkillMD API ${res?.status} on ${path}`, res?.status);
     return null;
@@ -217,4 +220,6 @@ export interface RegistrySkill {
   source_repo?: string | null;
   commit_sha?: string | null;
   security_flags?: string[];
+  /** What the registry saw in the skill's files: ships_binaries, install_hook. */
+  threat_labels?: string[];
 }

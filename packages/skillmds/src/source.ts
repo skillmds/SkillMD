@@ -204,29 +204,26 @@ export async function resolveTree(sourceUrl: string, ref?: string, opts: RemoteO
 export interface PackResolution {
   raw: string;
   files: SkillFileInput[];
-  pinMiss: boolean;
 }
 
-/** Fetch a pack's full file tree, degrading in two steps: pinned commit →
- *  default branch (source repos force-push; bad pins are a real-world
- *  condition) → null, letting the caller fall back to the registry copy.
- *  An unpinned fetch is acceptable degradation: the fetched SKILL.md is still
- *  linted before install and the unverified gate still applies. */
+/** Fetch a pack's full file tree from its source repo, at the pinned commit.
+ *
+ *  A skill with a pinned commit is read at that commit or not at all: when the
+ *  pin is gone (a force-push, a deleted repo) this answers null, and the caller
+ *  stops. It never reads the repo's default branch instead, because that is
+ *  content nobody reviewed. A skill the registry holds no commit for is read at
+ *  the repo's default branch, as there is no pin to keep. */
 export async function resolvePackFiles(
   skill: Pick<RegistrySkill, "source_repo" | "commit_sha">,
   fetchTree: (url: string, ref?: string) => Promise<TreeFile[]> = resolveTree,
 ): Promise<PackResolution | null> {
   if (!skill.source_repo) return null;
-  const attempts: { ref?: string; pinMiss: boolean }[] = [{ ref: skill.commit_sha ?? undefined, pinMiss: false }];
-  if (skill.commit_sha) attempts.push({ ref: undefined, pinMiss: true });
-  for (const attempt of attempts) {
-    try {
-      const files = await fetchTree(skill.source_repo, attempt.ref);
-      const sk = files.find((f) => f.path === "SKILL.md");
-      if (sk) return { raw: sk.contents.toString("utf8"), files, pinMiss: attempt.pinMiss };
-    } catch {
-      // pinned commit gone (force-push) or network/repo failure → next step
-    }
+  try {
+    const files = await fetchTree(skill.source_repo, skill.commit_sha ?? undefined);
+    const sk = files.find((f) => f.path === "SKILL.md");
+    if (sk) return { raw: sk.contents.toString("utf8"), files };
+  } catch {
+    // pinned commit gone (force-push) or network/repo failure
   }
   return null;
 }

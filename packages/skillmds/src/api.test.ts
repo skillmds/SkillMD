@@ -396,10 +396,19 @@ describe("fetchBundle on a busy registry", () => {
     expect(r.waits).toEqual([1000]);
   });
 
-  it("still answers null for an unavailable bundle unless told to be strict", async () => {
-    const r = retry();
+  it("still answers null for a bundle the registry could not serve (a 502) unless told to be strict", async () => {
+    const f: FetchLike = async () => new Response('{"error":"companion_unavailable"}', { status: 502 });
+    await expect(fetchBundle("https://api.test", "o/n", undefined, { fetch: f })).resolves.toBeNull();
+  });
+
+  it("a 404 means the skill is gone: it says so, strict or not, and never answers null", async () => {
     const f: FetchLike = async () => new Response("", { status: 404 });
-    await expect(fetchBundle("https://api.test", "o/n", undefined, { fetch: f, retry: r.retry })).resolves.toBeNull();
+    for (const strict of [false, true]) {
+      const err = await fetchBundle("https://api.test", "o/n", undefined, { fetch: f, strict }).catch((e) => e);
+      expect(err).toBeInstanceOf(RegistryError);
+      expect(err.status).toBe(404);
+      expect(err.message).toBe("This skill is not available on SkillMD.");
+    }
   });
 
   describe("strict", () => {

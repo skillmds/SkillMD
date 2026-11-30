@@ -5,6 +5,8 @@
 import { resolve } from "node:path";
 import { lint, skillMdFor } from "@skillmds/core";
 import { fetchBundle, IntegrityError, missingFilesNote } from "../api.js";
+import { NOT_AVAILABLE, PIN_GONE, RegistryError } from "../errors.js";
+import { skippedFilesLine, threatWarnings } from "../nativeFiles.js";
 import type { RegistrySkill } from "../api.js";
 import { AGENTS, agentDir, canonicalDir, detectAgents } from "../agents.js";
 import { looksLikeProject } from "../project.js";
@@ -118,6 +120,8 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
     files: SkillFileInput[];
     note: string;
     flags: string[];
+    /** Plain warnings from the registry's threat labels. */
+    warnings: string[];
   }
   const deny = Array.isArray(args.deny) ? (args.deny as unknown[]).map(String) : [];
 
@@ -127,7 +131,8 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
     // trips one is refused before anything is fetched or written. The flags are
     // the registry's own scan of the record, so nothing below can change them —
     // the pack fallback swaps the *bytes*, never the record this test reads.
-    const denied = flags.filter((f) => deny.includes(f));
+    const labels = skill.threat_labels ?? [];
+    const denied = [...flags, ...labels].filter((f) => deny.includes(f));
     if (denied.length) return { ok: false, refusal: notice(`Refused: ${o}/${n} carries denied security flags: ${denied.join(", ")}. Not installed.`) };
 
     const raw = skillMdFor(skill);
@@ -158,14 +163,15 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
         const fromGitHub = await getPackFiles(skill);
         if (fromGitHub) {
           files = fromGitHub.files;
-          // resolvePackFiles degrades from the pinned commit to the repo's
-          // default branch. That is acceptable — but the caller asked for a
-          // pinned revision and did not get one, so say so.
-          if (fromGitHub.pinMiss) note = "pinned commit unavailable upstream — fetched the source repo's default branch instead";
+        } else if (skill.commit_sha) {
+          // Pinned, and the pinned source is gone. The repo's default branch is
+          // not what was reviewed, so it is never read instead.
+          return { ok: false, refusal: notice(`Refused: ${o}/${n} ${PIN_GONE}.`) };
         } else note = "pack assets could not be fetched — only SKILL.md was written";
       }
     } catch (e) {
       // A tampered bundle is never a fallback case: refuse the whole install.
+      if (e instanceof RegistryError && e.status === 404) return { ok: false, refusal: notice(`Refused: ${NOT_AVAILABLE}`) };
       if (e instanceof IntegrityError) return { ok: false, refusal: notice(`Refused: ${o}/${n} failed integrity verification — ${e.message}. Not installed.`) };
       if (pack) note = `pack assets could not be fetched (${e instanceof Error ? e.message : String(e)}) — only SKILL.md was written`;
     }
@@ -180,10 +186,16 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
       const badWritten = refuseLint(written);
       if (badWritten) return { ok: false, refusal: badWritten };
     }
-    return { ok: true, pkg: { owner: o, name: n, skill, raw, files, note, flags } };
+    return { ok: true, pkg: { owner: o, name: n, skill, raw, files, note, flags, warnings: threatWarnings(labels) } };
   };
 
-  const rootRecord = await ctx.api<RegistrySkill>(`/api/skills/${owner}/${name}`);
+  let rootRecord: RegistrySkill;
+  try {
+    rootRecord = await ctx.api<RegistrySkill>(`/api/skills/${owner}/${name}`);
+  } catch (e) {
+    if (e instanceof RegistryError && e.status === 404) return notice(`Refused: ${NOT_AVAILABLE}`);
+    throw e;
+  }
   const prepared = await prepare(owner, name, rootRecord);
   if (!prepared.ok) return prepared.refusal;
   const { skill, files, note } = prepared.pkg;
@@ -243,6 +255,7 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
   // reported and the rest carry on.
   const alsoInstalled: { slug: string; used_by: string }[] = [];
   const alsoBlocked: { slug: string; reason: string }[] = [];
+  const depWarnings: string[] = [];
   for (const dep of found.pulled) {
     const slug = dep.registrySlug ?? dep.name;
     if (dep.unavailable || !dep.pkg) { alsoBlocked.push({ slug, reason: dep.unavailable ?? "could not be prepared" }); continue; }
@@ -262,6 +275,7 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
       alsoBlocked.push({ slug, reason: e instanceof Error ? e.message : String(e) });
       continue;
     }
+    for (const w of dep.pkg.warnings) depWarnings.push(`${slug}: ${w}`);
     countInstall(dep.pkg.owner, dep.pkg.name);
     alsoInstalled.push({ slug, used_by: dep.viaSlug ?? `${owner}/${name}` });
   }
@@ -276,8 +290,10 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
     skipped: r.skipped,
     // installSkill writes the whole tree or throws, so every file in `files`
     // reached disk — the count is the list's length, not a running tally.
-    files_written: files.length,
+    files_written: files.length - r.skippedFiles.length,
     security_flags: flags,
+    ...(prepared.pkg.warnings.length || depWarnings.length ? { warnings: [...prepared.pkg.warnings, ...depWarnings] } : {}),
+    ...(r.skippedFiles.length ? { files_skipped: r.skippedFiles } : {}),
     ...(note ? { note } : {}),
     ...(alsoInstalled.length ? { also_installed: alsoInstalled } : {}),
     ...(related.length ? { related } : {}),
@@ -295,7 +311,7 @@ export async function installFromRegistry(args: Record<string, unknown>, ctx: To
     content: [
       {
         type: "text",
-        text: `Installed ${owner}/${name} [${summary.scope}]: ${where}. ${files.length} file(s); security: ${flags.join(", ") || "unscanned"}.${note ? ` NOTE: ${note}` : ""}${extra}`,
+        text: `Installed ${owner}/${name} [${summary.scope}]: ${where}. ${files.length - r.skippedFiles.length} file(s); security: ${flags.join(", ") || "unscanned"}.${note ? ` NOTE: ${note}` : ""}${[...prepared.pkg.warnings, ...depWarnings].map((w) => ` WARNING: ${w}`).join("")}${r.skippedFiles.length ? ` NOTE: ${skippedFilesLine(r.skippedFiles)}.` : ""}${extra}`,
       },
     ],
     structuredContent: summary,

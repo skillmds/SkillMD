@@ -80,7 +80,7 @@ Install a skill. Sources: a registry slug (`owner/name`), a GitHub repo (`owner/
 | `--copy` | Copy from a local path instead of linking |
 | `-y, --yes` | Skip confirmation prompts |
 | `--skip-lint` | Install even with lint errors |
-| `--deny <flags...>` | Refuse skills carrying the named security flags |
+| `--deny <flags...>` | Refuse skills carrying the named security flags or labels (also `install_hook`, `ships_binaries`) |
 
 ### `skillmd list` (alias: `ls`)
 

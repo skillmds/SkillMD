@@ -5,7 +5,9 @@ import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import pc from "picocolors";
 import { lint, parseSkillMd } from "@skillmds/core";
-import { createClient, skillMdFor, fetchBundle, IntegrityError, RegistryError, missingFilesNote } from "../api.js";
+import { createClient, skillMdFor, fetchBundle, IntegrityError, NOT_AVAILABLE, RegistryError, missingFilesNote } from "../api.js";
+import { PIN_GONE } from "../errors.js";
+import { skippedFilesLine, threatWarnings } from "../nativeFiles.js";
 import type { BundleFile, Client, RegistrySkill } from "../api.js";
 import { collectFiles, resolvePackFiles, resolveSource, resolveTree } from "../source.js";
 import type { ResolvedSkill, TreeFile } from "../source.js";
@@ -87,8 +89,8 @@ export interface AddCandidate {
   type?: "single" | "pack";
   securityFlags?: string[];
   files?: SkillFileInput[];
-  /** The pinned commit was unreachable upstream; files came from the default branch. */
-  pinMiss?: boolean;
+  /** What the registry saw in the skill's files (ships_binaries, install_hook). */
+  threatLabels?: string[];
   /** Non-fatal caveat about how this candidate was resolved, shown as a ⚠ line. */
   note?: string;
   /** Remarks that belong in --json's warnings and nowhere on the terminal: how a
@@ -346,7 +348,7 @@ async function candidateFromRecord(
   const skillName = skill.slug.split("/")[1] || name;
   const meta = {
     name: skillName, slug: skillName, registrySlug, source, commit_sha: skill.commit_sha ?? undefined,
-    verified: skill.verified, type: skill.type, securityFlags: skill.security_flags,
+    verified: skill.verified, type: skill.type, securityFlags: skill.security_flags, threatLabels: skill.threat_labels,
     ...(skill.source_repo ? { sourceRepo: skill.source_repo } : {}),
   };
   // --ref asks for the source at a ref the registry's pinned bundle can't hold.
@@ -363,6 +365,8 @@ async function candidateFromRecord(
     // A failed integrity check must never silently downgrade to an
     // unverified GitHub fetch — surface it so the install hard-blocks.
     if (e instanceof IntegrityError) throw e;
+    // The registry no longer serves this skill: there is nothing to fall back to.
+    if (e instanceof RegistryError && e.status === 404) throw e;
     // Any other bundle failure (an oversized bundle, say): the registry still
     // knows the skill, so its source_repo is next, never owner/name on GitHub.
   }
@@ -382,6 +386,9 @@ async function candidateFromRecord(
   if (skill.type === "pack") {
     const pack = await resolvePackFiles(skill, opts.fetchTree);
     if (pack) return { ...meta, ...pack };
+    // Pinned, and the pinned source is gone: the repo's default branch is not
+    // what was reviewed, so it is not an option. Stop here.
+    if (skill.commit_sha) return { ...meta, raw: skillMdFor(skill), unavailable: PIN_GONE };
   }
   return { ...meta, raw: skillMdFor(skill), ...(skill.type === "pack" ? { companionsMissing: true } : {}) };
 }
@@ -435,7 +442,9 @@ export async function resolveRegistrySlug(
     return rs.map((r) => ({ name: r.slug, raw: r.raw, slug: r.slug, source: ghSource, note }));
   } catch (e) {
     if (registryDown) throw registryUnreachableError(arg, registryHost, registryDown);
-    throw e;
+    // The registry said it has no such skill and neither does GitHub: the skill
+    // was removed or is held back, whichever it was.
+    throw new RegistryError(NOT_AVAILABLE, 404);
   }
 }
 
@@ -1089,7 +1098,9 @@ async function installOne(c: AddCandidate, ctx: InstallContext): Promise<Candida
   }
   const result = lint(c.raw, { slug: c.slug });
   const securityFlags = [...new Set([...result.security.flags, ...(c.securityFlags ?? [])])];
-  const deniedFlags = securityFlags.filter((f) => ctx.deny.has(f));
+  // --deny takes the registry's threat labels (ships_binaries, install_hook) as
+  // well as the security flags.
+  const deniedFlags = [...securityFlags, ...(c.threatLabels ?? [])].filter((f) => ctx.deny.has(f));
 
   if (!ctx.flags.skipLint && !result.ok) {
     return {
@@ -1132,7 +1143,8 @@ async function installOne(c: AddCandidate, ctx: InstallContext): Promise<Candida
 
   const notices: Notice[] = [];
   if (out.replaced) notices.push(replacedNotice(`${c.name}: replaced previous install (${out.replaced})`));
-  if (c.pinMiss) notices.push(warnNotice(`${c.name}: pinned commit unavailable upstream — fetched the source repo's default branch instead`));
+  for (const w of threatWarnings(c.threatLabels)) notices.push(warnNotice(`${c.name}: ${w}`));
+  if (out.skippedFiles.length) notices.push(warnNotice(`${c.name}: ${skippedFilesLine(out.skippedFiles)}`));
   if (c.note) notices.push(warnNotice(`${c.name}: ${c.note}`));
   for (const q of c.quietNotes ?? []) notices.push(quietNotice(`${c.name}: ${q}`));
   if (c.companionsMissing) {
@@ -1377,7 +1389,7 @@ export function addCommand(): Command {
     // older install snippets that pass it don't error.
     .addOption(new Option("--allow-unverified").hideHelp())
     .option("--skip-lint", "install even if the skill fails lint")
-    .option("--deny <flags...>", "refuse skills carrying any of these security flags (opt-in)")
+    .option("--deny <flags...>", "refuse skills carrying any of these security flags or labels, such as install_hook or ships_binaries (opt-in)")
     .option("--with-related", "also install the skills a skill only points at (see, link), not just the ones it calls")
     .option("--no-deps", "install only what was asked for: no dependencies, and nothing looked up for them")
     .action(async (source: string, opts: AddFlags & { copy?: boolean }, cmd: Command) => {

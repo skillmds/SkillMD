@@ -2,6 +2,13 @@
 
 All notable changes to `get-skill` (published as `skillmds` until 1.3.6) are documented here. Versions follow [semver](https://semver.org).
 
+## 1.5.1
+
+- **A program file is never installed.** The installer drops any native program file a skill's files contain, whatever the registry or a repo sent: by name (`.exe .dll .so .dylib .scr .msi .com .sys .cpl .ocx`) and by content (Windows PE, ELF and Mach-O images, universal binaries included, so a renamed `tool.txt` is caught; Java class files are not). The files left out are named once, in one short line. The same rule applies to `skillmd_install`, `update` and every install route.
+- **Warnings from the registry.** When a skill's record carries threat labels, `add` prints them in plain words: "This skill includes a program file. It is not installed." (`ships_binaries`) and "This skill runs code when installed. Review it before using it." (`install_hook`); `skillmd_install` returns them as `warnings` in its result. The install carries on. `--deny install_hook` and `--deny ships_binaries` (and `deny` in the MCP tool) refuse such a skill; the existing flag names work as before.
+- **A pinned skill is read at its pinned commit or not at all.** When a pack's registry bundle is unavailable and its pinned source commit is gone, `add`, `update` and `skillmd_install` stop with a clear message instead of installing the source repo's default branch. A skill with no pinned commit is read as before. `update` keeps the installed version.
+- **A held or removed skill says so.** A skill the registry no longer serves (404 on its record or its bundle) ends with "This skill is not available on SkillMD." and a non-zero exit, and is not looked up as a GitHub repository.
+
 ## 1.5.0
 
 - **Installing a skill installs the skills it depends on.** A skill that hands its work to another (`Call the Skill tool with "grilling"`, `Invoke the tdd skill`) is an empty shell without it, so `add` installs what it calls too, silently and at any count, with one plain line each: `also installs grilling (used by grill-me)`. Dependencies never cross owners, a skill that is already installed is left alone, and one that fails a check is a normal blocked skill while the one you asked for stays installed.

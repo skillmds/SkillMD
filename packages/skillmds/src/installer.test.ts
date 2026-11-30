@@ -4,12 +4,27 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { installSkill, uninstallSkill, digestOf, listInstalled, defaultLink, isInstalled } from "./installer.js";
 import { readLock } from "./lock.js";
+import { fakePe } from "./nativeFiles.test.js";
 
 const tmps: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), "skillmd-inst-")); tmps.push(d); return d; };
 afterEach(() => { for (const d of tmps.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
 const files = [{ path: "SKILL.md", contents: "---\nname: demo\ndescription: d\n---\nbody" }, { path: "ref/a.md", contents: "A" }];
+
+describe("installSkill: program files", () => {
+  it("never writes a native program file, by name or by content, and reports it", async () => {
+    const cwd = tmp(); mkdirSync(join(cwd, ".claude"));
+    const bundle = [...files, { path: "tool.txt", contents: fakePe() }, { path: "bin/libcurl.dll", contents: Buffer.from("x") }, { path: "gup.xml", contents: "<a/>" }];
+    const r = await installSkill({ name: "demo", files: bundle, source: "registry:o/demo", scope: { global: false, cwd }, agents: ["claude-code"] });
+    const dir = join(cwd, ".agents", "skills", "demo");
+    expect(existsSync(join(dir, "tool.txt"))).toBe(false);
+    expect(existsSync(join(dir, "bin", "libcurl.dll"))).toBe(false);
+    expect(existsSync(join(dir, "gup.xml"))).toBe(true);
+    expect(r.skippedFiles).toEqual(["tool.txt", "bin/libcurl.dll"]);
+    expect(r.digest).toBe(digestOf([...files, { path: "gup.xml", contents: "<a/>" }]));
+  });
+});
 
 describe("installSkill", () => {
   it("writes the canonical copy once and links each agent dir to it", async () => {

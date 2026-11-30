@@ -8,6 +8,8 @@ import { createClient, fetchBundle, skillMdFor } from "../api.js";
 import type { RegistrySkill } from "../api.js";
 import { resolvePackFiles, resolveSource, resolveTree } from "../source.js";
 import { gigetInput, parseSource } from "../sources.js";
+import { dropNativeFiles } from "../nativeFiles.js";
+import { PIN_GONE } from "../errors.js";
 import { digestOf, installSkill, listInstalled } from "../installer.js";
 import type { SkillFileInput } from "../installer.js";
 import { readLock } from "../lock.js";
@@ -62,6 +64,8 @@ export function makeDefaultUpdateDeps(opts: DefaultUpdateDepsOptions = {}): Upda
         if (skill.type === "pack") {
           const pack = await resolvePackFiles(skill);
           if (pack) return { files: pack.files, commit_sha: skill.commit_sha ?? undefined };
+          // Pinned and gone: never swap a full install for SKILL.md alone, or for the default branch.
+          if (skill.commit_sha) throw new Error(`${PIN_GONE} — kept the installed version`);
         }
         return { files: [{ path: "SKILL.md", contents: skillMdFor(skill) }], commit_sha: skill.commit_sha ?? undefined };
       }
@@ -105,7 +109,7 @@ export async function runUpdate(names: string[], flags: UpdateFlags, deps: Updat
         if (!latest) { failed.push(s.name); lines.push(pc.red(`${GLYPH.blocked} ${label} no longer available upstream (${entry.source})`)); continue; }
         // A registry pin is authoritative: same commit, same skill, no digest needed.
         if (entry.source.startsWith("registry:") && latest.commit_sha && entry.commit_sha && latest.commit_sha === entry.commit_sha) { lines.push(pc.dim(`- ${label} up to date`)); continue; }
-        if (digestOf(latest.files) === entry.digest) { lines.push(pc.dim(`- ${label} up to date`)); continue; }
+        if (digestOf(dropNativeFiles(latest.files).kept) === entry.digest) { lines.push(pc.dim(`- ${label} up to date`)); continue; }
         if (flags.check) { available.push(s.name); lines.push(pc.yellow(`↑ ${label} update available`)); continue; }
         const md = latest.files.find((f) => f.path === "SKILL.md");
         const raw = md ? (typeof md.contents === "string" ? md.contents : md.contents.toString("utf8")) : "";

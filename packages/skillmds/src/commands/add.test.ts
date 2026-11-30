@@ -109,23 +109,46 @@ describe("pack installs", () => {
     const dir = r.written[0]!.dir;
     expect(readFileSync(join(dir, "assets", "saas.md"), "utf8")).toContain("SaaS template");
   });
-  it("warns when the pinned commit was unavailable and the default branch was used", async () => {
+  it("prints a plain warning for each threat label the registry returned, and keeps going", async () => {
     const cwd = mkdtempSync(join(tmpdir(), "skillmd-pack-"));
     const deps: AddDeps = {
+      resolve: async () => [{ name: "p", raw: VALID, slug: "p", registrySlug: "o/p", threatLabels: ["ships_binaries", "install_hook"] }],
+      fireInstall: () => {},
+    };
+    const r = await runAdd("o/p", { ...sameHome(cwd), yes: true }, deps);
+    expect(r.exitCode).toBe(0);
+    expect(r.output).toContain("This skill includes a program file. It is not installed.");
+    expect(r.output).toContain("This skill runs code when installed. Review it before using it.");
+  });
+  it("--deny install_hook and --deny ships_binaries refuse those skills; the old flag names still work", async () => {
+    for (const label of ["install_hook", "ships_binaries"]) {
+      const cwd = mkdtempSync(join(tmpdir(), "skillmd-pack-"));
+      const deps: AddDeps = {
+        resolve: async () => [{ name: "p", raw: VALID, slug: "p", registrySlug: "o/p", threatLabels: [label], securityFlags: ["network_calls"] }],
+        fireInstall: () => {},
+      };
+      const r = await runAdd("o/p", { ...sameHome(cwd), deny: [label] }, deps);
+      expect(r.exitCode).toBe(1);
+      expect(r.blocked?.[0]?.reason).toBe(`denied security flags: ${label}`);
+      expect(existsSync(join(cwd, ".agents", "skills", "p"))).toBe(false);
+      const old = await runAdd("o/p", { ...sameHome(cwd), deny: ["network_calls"] }, deps);
+      expect(old.exitCode).toBe(1);
+    }
+  });
+  it("never writes a program file a bundle carries, and lists it once", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "skillmd-pack-"));
+    const pe = Buffer.alloc(0x100); pe.write("MZ"); pe.writeUInt32LE(0x80, 0x3c); pe.write("PE\0\0", 0x80, "latin1");
+    const deps: AddDeps = {
       resolve: async () => [{
-        name: "seo-plan", raw: VALID, slug: "seo-plan", registrySlug: "o/seo-plan",
-        verified: true, type: "pack", pinMiss: true,
-        files: [
-          { path: "SKILL.md", contents: VALID },
-          { path: "assets/saas.md", contents: "# SaaS template" },
-        ],
+        name: "p", raw: VALID, slug: "p", registrySlug: "o/p", type: "pack",
+        files: [{ path: "SKILL.md", contents: VALID }, { path: "tool.txt", contents: pe }, { path: "libcurl.dll", contents: Buffer.from("x") }],
       }],
       fireInstall: () => {},
     };
-    const r = await runAdd("o/seo-plan", { ...sameHome(cwd) }, deps);
-    expect(r.written).toHaveLength(1);
-    expect(r.output).toMatch(/pinned commit unavailable/i);
-    expect(r.output).not.toMatch(/only SKILL\.md/i);
+    const r = await runAdd("o/p", { ...sameHome(cwd) }, deps);
+    expect(existsSync(join(cwd, ".agents", "skills", "p", "tool.txt"))).toBe(false);
+    expect(existsSync(join(cwd, ".agents", "skills", "p", "libcurl.dll"))).toBe(false);
+    expect(r.output).toContain("program files not installed: tool.txt, libcurl.dll");
   });
   // Was keyed on `type === "pack" && !files`, which also fired for a pack that
   // simply has no companions. The resolver now says so itself when it could not
@@ -174,23 +197,22 @@ describe("resolvePackFiles degrade order", () => {
     const refs: (string | undefined)[] = [];
     const r = await resolvePackFiles(skill, async (_url, ref) => { refs.push(ref); return tree(["SKILL.md", "assets/a.md"]); });
     expect(refs).toEqual([skill.commit_sha]);
-    expect(r?.pinMiss).toBe(false);
     expect(r?.files.map((f) => f.path)).toEqual(["SKILL.md", "assets/a.md"]);
     expect(r?.raw).toBe(VALID);
   });
 
-  it("retries the default branch when the pin is gone, and flags pinMiss", async () => {
+  it("never reads the default branch when the pin is gone: it answers null", async () => {
     const refs: (string | undefined)[] = [];
     const r = await resolvePackFiles(skill, async (_url, ref) => {
       refs.push(ref);
       if (ref) throw new Error("404");
       return tree(["SKILL.md"]);
     });
-    expect(refs).toEqual([skill.commit_sha, undefined]);
-    expect(r?.pinMiss).toBe(true);
+    expect(refs).toEqual([skill.commit_sha]);
+    expect(r).toBeNull();
   });
 
-  it("returns null when both attempts fail (caller falls back to the registry copy)", async () => {
+  it("returns null when the pinned read fails", async () => {
     const r = await resolvePackFiles(skill, async () => { throw new Error("offline"); });
     expect(r).toBeNull();
   });
@@ -198,7 +220,7 @@ describe("resolvePackFiles degrade order", () => {
   it("advances past a tree with no SKILL.md and falls back to null if none has one", async () => {
     const refs: (string | undefined)[] = [];
     const r = await resolvePackFiles(skill, async (_url, ref) => { refs.push(ref); return tree(["README.md"]); });
-    expect(refs).toEqual([skill.commit_sha, undefined]);
+    expect(refs).toEqual([skill.commit_sha]);
     expect(r).toBeNull();
   });
 
@@ -490,7 +512,7 @@ describe("--json is a contract", () => {
     const r = await runAdd(
       "o/p",
       { cwd: home, home, global: true, yes: true, json: true, agent: ["claude-code"], env: {} },
-      depsReturning([{ name: "p", raw: VALID, slug: "p", pinMiss: true }]),
+      depsReturning([{ name: "p", raw: VALID, slug: "p", note: "pinned commit unavailable" }]),
     );
     const doc = JSON.parse(r.output) as { ok: boolean; warnings: string[] };
     expect(doc.ok).toBe(true);
@@ -1129,7 +1151,6 @@ describe("resolveRegistrySlug: the registry first, GitHub as the fallback", () =
     const [c] = await resolveRegistrySlug(slugSpec("antfu", "vite"), "registry:antfu/vite", client, hooks);
     expect(calls.tree).toEqual([[VITE_SOURCE, VITE_SHA]]);
     expect(calls.source).toEqual([]);
-    expect(c!.pinMiss).toBe(false);
     expect(c!.source).toBe("registry:antfu/vite");
     expect(c!.commit_sha).toBe(VITE_SHA);
     expect(c!.files?.map((f) => f.path)).toEqual(["SKILL.md", "references/config.md"]);
@@ -1177,12 +1198,37 @@ describe("a skill the registry knows never falls back to github.com/<owner>/<nam
     expect(c!.note).toBeUndefined();
   });
 
-  it("when the bundle and the source_repo both fail, it installs the registry's own SKILL.md", async () => {
+  it("when the bundle fails and the pinned source is gone, it stops rather than install unpinned content", async () => {
     const { client, hooks, calls } = slugWorld(viteRecord(), tooBig, { fetchTree: async () => { throw new Error("offline"); } });
     const [c] = await resolveRegistrySlug(slugSpec("antfu", "vite"), "registry:antfu/vite", client, hooks);
     expect(calls.source).toEqual([]);
-    expect(c!.raw).toBe(VITE_MD);
+    expect(c!.unavailable).toBe("its pinned source is no longer available upstream, so it was not installed");
     expect(c!.registrySlug).toBe("antfu/vite");
+  });
+
+  it("a pack with no pinned commit still installs the registry's own SKILL.md when its source is unreachable", async () => {
+    const { client, hooks } = slugWorld(viteRecord({ commit_sha: null }), tooBig, { fetchTree: async () => { throw new Error("offline"); } });
+    const [c] = await resolveRegistrySlug(slugSpec("antfu", "vite"), "registry:antfu/vite", client, hooks);
+    expect(c!.unavailable).toBeUndefined();
+    expect(c!.raw).toBe(VITE_MD);
+  });
+
+  it("carries the registry's threat labels onto the candidate", async () => {
+    const { client, hooks } = slugWorld(viteRecord({ type: "single", threat_labels: ["install_hook"] }));
+    const [c] = await resolveRegistrySlug(slugSpec("antfu", "vite"), "registry:antfu/vite", client, hooks);
+    expect(c!.threatLabels).toEqual(["install_hook"]);
+  });
+
+  it("a held skill (bundle 404) is not available: no fallback to GitHub or the source repo", async () => {
+    const { client, hooks, calls } = slugWorld(viteRecord(), () => new Response("", { status: 404 }));
+    await expect(resolveRegistrySlug(slugSpec("antfu", "vite"), "registry:antfu/vite", client, hooks)).rejects.toThrow("This skill is not available on SkillMD.");
+    expect(calls.tree).toEqual([]);
+    expect(calls.source).toEqual([]);
+  });
+
+  it("a slug the registry 404s and GitHub cannot serve is not available either", async () => {
+    const { client, hooks } = slugWorld(registry404(), BUNDLE_DOWN, { fetchSource: async () => { throw new Error("404 Not Found"); } });
+    await expect(resolveRegistrySlug(slugSpec("o", "r"), "registry:o/r", client, hooks)).rejects.toThrow("This skill is not available on SkillMD.");
   });
 
   it("a single whose bundle fails installs the registry's own SKILL.md and reads nothing from GitHub", async () => {

@@ -11,6 +11,7 @@ import type { ScopeOptions } from "./agents.js";
 import { WINDOWS_RESERVED } from "./limits.js";
 import { readLock, removeEntry, upsertEntry } from "./lock.js";
 import type { LockEntry } from "./lock.js";
+import { dropNativeFiles } from "./nativeFiles.js";
 import { filesForInstall } from "./provenance.js";
 
 export interface SkillFileInput { path: string; contents: string | Buffer }
@@ -42,6 +43,8 @@ export interface InstallResult {
   /** Source of the entry that was replaced under --force, if any. */
   replaced?: string;
   digest: string;
+  /** Program files the bundle held and this install did not write. */
+  skippedFiles: string[];
 }
 
 const NAME_OK = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
@@ -123,6 +126,8 @@ function removeSkillPath(p: string): boolean {
 // without a breaking change to the public contract.
 export async function installSkill(req: InstallRequest): Promise<InstallResult> {
   assertSafeName(req.name);
+  // Never write a native program file, whatever it is called and whoever sent it.
+  const { kept: files, skipped: skippedFiles } = dropNativeFiles(req.files);
   const scope = req.scope;
   const cwd = resolve(scope.cwd ?? process.cwd());
   const canonRoot = canonicalDir(scope);
@@ -162,7 +167,7 @@ export async function installSkill(req: InstallRequest): Promise<InstallResult> 
   try {
     // A registry install's SKILL.md gains its SkillMD page; the lock digest
     // below stays on req.files, the bytes the registry served and update compares.
-    writeTree(staging, filesForInstall(req.files, req.source));
+    writeTree(staging, filesForInstall(files, req.source));
   } catch (e) {
     rmSync(staging, { recursive: true, force: true });
     throw e;
@@ -230,11 +235,11 @@ export async function installSkill(req: InstallRequest): Promise<InstallResult> 
     modes[agentId] = mode;
   }
 
-  const digest = digestOf(req.files);
+  const digest = digestOf(files);
   upsertEntry(lockScope, req.name, {
     source: req.source, commit_sha: req.commit_sha, digest, agents: targets.map((t) => t.agent), mode: modes,
   });
-  return { canonical, targets, skipped, replaced, digest };
+  return { canonical, targets, skipped, replaced, digest, skippedFiles };
 }
 
 /** Is something already installed under this name in this scope: a lock entry,
