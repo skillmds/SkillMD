@@ -170,6 +170,8 @@ export interface CompletedMember {
   files?: SkillFileInput[];
   /** Companions that carry no checksum on record. */
   unverified: number;
+  /** Linked companions the source repo no longer serves (404/410): left out, the rest installs. */
+  missing?: string[];
   /** Why this member cannot be installed. */
   failure?: string;
 }
@@ -202,13 +204,22 @@ function gapUrl(url: string, base: string): string | null {
   return null;
 }
 
+/** A companion the registry only links to: no checksum on record, and either
+ *  marked as a GitHub link or answered from off the registry (the registry's
+ *  /files/ route redirects a link to the source repo). */
+function isSourceLink(file: ManifestFile, finalUrl: string, base: string): boolean {
+  if (file.sha256) return false;
+  if (file.storage === "github") return true;
+  try { return new URL(finalUrl).origin !== new URL(base).origin; } catch { return false; }
+}
+
 function failureText(e: unknown): string {
   if (e instanceof RegistryError) return describeFailure(e);
   if (e instanceof Error) return (e.cause as Error | undefined)?.message ?? e.message;
   return String(e);
 }
 
-interface Slot { file: ManifestFile; bytes?: Buffer; failure?: string }
+interface Slot { file: ManifestFile; bytes?: Buffer; failure?: string; gone?: boolean }
 interface Work {
   member: ArchiveMember;
   slots: Slot[];
@@ -258,10 +269,12 @@ export async function completeMembers(archive: PluginArchive, members: ArchiveMe
     w.failure = w.slots.find((s) => s.failure)?.failure ?? w.failure;
     if (w.failure) return { member: w.member, unverified: 0, failure: w.failure };
     const sk = archive.entries[`${w.member.dir}/SKILL.md`]!;
+    const missing = w.slots.filter((s) => s.gone).map((s) => s.file.path);
     return {
       member: w.member,
       unverified: w.unverified,
-      files: [{ path: "SKILL.md", contents: Buffer.from(sk) }, ...w.slots.map((s) => ({ path: s.file.path, contents: s.bytes! }))],
+      ...(missing.length ? { missing } : {}),
+      files: [{ path: "SKILL.md", contents: Buffer.from(sk) }, ...w.slots.filter((s) => !s.gone).map((s) => ({ path: s.file.path, contents: s.bytes! }))],
     };
   });
 }
@@ -302,7 +315,20 @@ async function fetchGap(w: Work, slot: Slot, net: PluginNet): Promise<void> {
     fail(w, slot, `could not fetch ${path}: ${failureText(e)}`);
     return;
   }
-  if (!res.ok) { fail(w, slot, `could not fetch ${path}: HTTP ${res.status}`); return; }
+  if (!res.ok) {
+    // A link back to the source repo (no checksum on record; the registry's
+    // /files/ route redirects it to the repo) that the repo no longer serves: the author moved or deleted the file. The rest of the
+    // skill still installs and the caller names what was left out, as the
+    // bundle route does. A registry-held file (it has a checksum) that is gone,
+    // or any other status (busy, server error), still blocks the member.
+    if ((res.status === 404 || res.status === 410) && isSourceLink(slot.file, res.url || url, net.base)) {
+      slot.gone = true;
+      await res.body?.cancel().catch(() => {});
+      return;
+    }
+    fail(w, slot, `could not fetch ${path}: HTTP ${res.status}`);
+    return;
+  }
   const declared = Number(res.headers.get("content-length"));
   if (declared > MAX_PACK_BYTES) { fail(w, slot, `pack too large: > ${Math.round(MAX_PACK_BYTES / (1024 * 1024))}MB`); return; }
   let bytes: Buffer;

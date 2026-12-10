@@ -619,6 +619,7 @@ async function candidatesFromManifest(
     // A member with no companions is just its SKILL.md; nothing to list.
     ...(c.files && c.files.length > 1 ? { files: c.files } : {}),
     ...(c.failure ? { unavailable: c.failure } : {}),
+    ...(c.missing?.length ? { note: missingFilesNote(c.missing) } : {}),
     ...(c.unverified ? { quietNotes: [unverifiedFilesNote(c.unverified)] } : {}),
     plugin,
   }));

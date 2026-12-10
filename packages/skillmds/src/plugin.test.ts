@@ -199,6 +199,49 @@ describe("completeMembers", () => {
       expect(out[0]!.failure).toBe("could not fetch f.md: HTTP 404");
     });
 
+    describe("a linked file the source repo no longer serves", () => {
+      const RAW = "https://raw.githubusercontent.com/o/r/main/skills/a";
+      const link = (path: string) => file(path, "x", { sha: null, url: `${RAW}/${path}` });
+
+      it("is left out with its path recorded, and the rest of the member installs", async () => {
+        const f = (async (u: string) => (String(u).endsWith("/gone.md") ? new Response("404: Not Found", { status: 404 }) : new Response("KEPT", { status: 200 }))) as unknown as typeof fetch;
+        const m = manifestOf([member("a", [link("gone.md"), link("kept.md"), file("held.md", "H")])]);
+        const out = await run(m, { "a/SKILL.md": "# a", "a/held.md": "H" }, f);
+        expect(out[0]!.failure).toBeUndefined();
+        expect(out[0]!.missing).toEqual(["gone.md"]);
+        expect(out[0]!.files!.map((x) => x.path)).toEqual(["SKILL.md", "kept.md", "held.md"]);
+      });
+
+      it("counts 410 as gone too", async () => {
+        const f = (async () => new Response("", { status: 410 })) as unknown as typeof fetch;
+        const out = await run(manifestOf([member("a", [link("f.md")])]), { "a/SKILL.md": "# a" }, f);
+        expect(out[0]!.failure).toBeUndefined();
+        expect(out[0]!.missing).toEqual(["f.md"]);
+      });
+
+      it("still blocks the member on any other status", async () => {
+        const f = (async () => new Response("", { status: 500 })) as unknown as typeof fetch;
+        const out = await run(manifestOf([member("a", [link("f.md")])]), { "a/SKILL.md": "# a" }, f);
+        expect(out[0]!.failure).toBe("could not fetch f.md: HTTP 500");
+      });
+
+      it("is left out when the registry's /files/ route redirects the link to a 404", async () => {
+        const f = (async () => new Response("", { status: 404 })) as unknown as typeof fetch;
+        const viaRegistry = file("refs/m.md", "x", { sha: null });
+        const out = await run(manifestOf([member("a", [{ ...viaRegistry, storage: "github" }])]), { "a/SKILL.md": "# a" }, f);
+        expect(out[0]!.failure).toBeUndefined();
+        expect(out[0]!.missing).toEqual(["refs/m.md"]);
+      });
+
+      it("never treats a missing registry-held file as gone", async () => {
+        const f = (async () => new Response("", { status: 404 })) as unknown as typeof fetch;
+        const noSha = await run(manifestOf([member("a", [file("f.md", "x", { sha: null })])]), { "a/SKILL.md": "# a" }, f);
+        expect(noSha[0]!.failure).toBe("could not fetch f.md: HTTP 404");
+        const withSha = await run(manifestOf([member("a", [file("f.md", "F", { url: `${RAW}/f.md` })])]), { "a/SKILL.md": "# a" }, f);
+        expect(withSha[0]!.failure).toBe("could not fetch f.md: HTTP 404");
+      });
+    });
+
     it("blocks the member when what arrives contradicts the checksum", async () => {
       const f = (async () => new Response("WRONG", { status: 200 })) as unknown as typeof fetch;
       const out = await run(manifestOf([member("a", [file("f.md", "RIGHT")])]), { "a/SKILL.md": "# a" }, f);
