@@ -2,6 +2,10 @@
 
 All notable changes to `get-skill` (published as `skillmds` until 1.3.6) are documented here. Versions follow [semver](https://semver.org).
 
+## 1.5.2
+
+- **A plugin skill installs when its source repo deleted one of its files.** A companion file the registry only links to, and the source repo now answers 404 or 410 for, is left out and named in one line, and the rest of the skill installs. Before, `add plugin:…` blocked the whole skill (`could not fetch …: HTTP 404`). A file the registry holds itself, or any other error, still blocks the skill. Single-skill installs already worked this way.
+
 ## 1.5.1
 
 - **A program file is never installed.** The installer drops any native program file a skill's files contain, whatever the registry or a repo sent: by name (`.exe .dll .so .dylib .scr .msi .com .sys .cpl .ocx`) and by content (Windows PE, ELF and Mach-O images, universal binaries included, so a renamed `tool.txt` is caught; Java class files are not). The files left out are named once, in one short line. The same rule applies to `skillmd_install`, `update` and every install route.
